@@ -14,16 +14,20 @@ env:
 
 jobs:
   build-deps-image:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
     strategy:
       matrix:
-        os_image: ["quay.io/pypa/manylinux_2_34_x86_64"]
-        os_tag_slug: ["manylinux_2_34_x86_64"]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     env:
-      TAG: ghcr.io/${{ github.repository }}/deps:${{ matrix.os_tag_slug }}
+      OS_IMAGE: quay.io/pypa/manylinux_2_34_${{ matrix.arch }}
+      TAG: ghcr.io/${{ github.repository }}/deps:manylinux_2_34_${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v6
 
@@ -36,11 +40,11 @@ jobs:
 
       - name: Build Docker image
         run: |
-          echo "Building base image for ${{ matrix.os_image }}..."
+          echo "Building base image for ${{ env.OS_IMAGE }}..."
           docker build \
             --cache-to type=inline \
             --cache-from ${{ env.TAG }} \
-            --build-arg BASE_IMAGE=${{ matrix.os_image }} \
+            --build-arg BASE_IMAGE=${{ env.OS_IMAGE }} \
             --build-arg HDF5_VERSION=${{ env.HDF5_VERSION }} \
             -f Dockerfile \
             -t ${{ env.TAG }} .
@@ -50,14 +54,30 @@ jobs:
 
   build-wheels:
     needs: [build-deps-image]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: read
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            platform: manylinux_x86_64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            platform: manylinux_aarch64
+          - arch: arm64
+            runner: macos-15
+            platform: macosx_arm64
     env:
       CIBW_MANYLINUX_X86_64_IMAGE: ghcr.io/${{ github.repository }}/deps:manylinux_2_34_x86_64
-      CIBW_BUILD: "cp311-manylinux_x86_64 cp312-manylinux_x86_64 cp313-manylinux_x86_64 cp314-manylinux_x86_64"
-      CIBW_ENVIRONMENT: "LD_LIBRARY_PATH=/opt/rh/gcc-toolset-14/root/usr/lib64:/usr/lib64:/usr/lib"
+      CIBW_MANYLINUX_AARCH64_IMAGE: ghcr.io/${{ github.repository }}/deps:manylinux_2_34_aarch64
+      CIBW_ARCHS: ${{ matrix.arch }}
+      CIBW_BUILD: "cp311-${{ matrix.platform }} cp312-${{ matrix.platform }} cp313-${{ matrix.platform }} cp314-${{ matrix.platform }}"
+      CIBW_ENVIRONMENT_LINUX: "LD_LIBRARY_PATH=/opt/rh/gcc-toolset-14/root/usr/lib64:/usr/lib64:/usr/lib"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CIBW_ENVIRONMENT_MACOS: "HDF5_DIR=$HDF5_DIR H5PY_ROS3=1 H5PY_DIRECT_VFD=0 MACOSX_DEPLOYMENT_TARGET=11.0"
       CIBW_TEST_COMMAND: >-
         python -c "import importlib.util as u, h5py_s3;
         assert u.find_spec('h5py') is None, 'h5py in env';
@@ -71,11 +91,28 @@ jobs:
           enable-cache: true
 
       - name: Log in to GitHub Container Registry
+        if: runner.os == 'Linux'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache macOS dependencies
+        if: runner.os == 'macOS'
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.deps
+          key: deps-${{ runner.os }}-${{ matrix.arch }}-hdf5-${{ env.HDF5_VERSION }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('scripts/build_deps_macos.sh') }}
+
+      - name: Build macOS dependencies
+        if: runner.os == 'macOS' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: sh scripts/build_deps_macos.sh "$GITHUB_WORKSPACE/.deps"
+
+      - name: Set HDF5_DIR
+        if: runner.os == 'macOS'
+        run: echo "HDF5_DIR=$GITHUB_WORKSPACE/.deps" >> "$GITHUB_ENV"
 
       - name: Download and extract h5py
         run: |
@@ -102,7 +139,7 @@ jobs:
       - name: Upload wheels artifact
         uses: actions/upload-artifact@v6
         with:
-          name: wheelhouse
+          name: wheelhouse-${{ matrix.arch }}
           path: wheelhouse/
 
   publish-wheels:
@@ -115,7 +152,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: wheelhouse
+          pattern: wheelhouse-*
+          merge-multiple: true
           path: wheelhouse/
 
       - name: Set up uv
