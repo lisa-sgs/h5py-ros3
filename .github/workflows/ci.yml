@@ -6,6 +6,7 @@ on:
       - "main"
     tags:
       - "*"
+  pull_request:
 
 env:
   # Make sure to keep these variables in sync in .gitlab-ci.yml.
@@ -78,10 +79,19 @@ jobs:
       CIBW_ENVIRONMENT_LINUX: "LD_LIBRARY_PATH=/opt/rh/gcc-toolset-14/root/usr/lib64:/usr/lib64:/usr/lib"
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       CIBW_ENVIRONMENT_MACOS: "HDF5_DIR=$HDF5_DIR H5PY_ROS3=1 H5PY_DIRECT_VFD=0 MACOSX_DEPLOYMENT_TARGET=11.0"
+
+      # Install dependencies in each cibuildwheel test environment.
+      CIBW_TEST_REQUIRES: "pytest mypy"
+
+      # Copy tests into cibuildwheel's temporary test directory.
+      CIBW_TEST_SOURCES: "tests_h5py_s3"
+
+      # Each built wheel is tested independently.
       CIBW_TEST_COMMAND: >-
-        python -c "import importlib.util as u, h5py_s3;
-        assert u.find_spec('h5py') is None, 'h5py in env';
-        assert 'ros3' in h5py_s3.registered_drivers(), 'ros3 not in env'"
+        python -m pytest -q tests_h5py_s3/test_ros3.py &&
+        python -m mypy --strict --no-incremental tests_h5py_s3/test_typing.py &&
+        python -c "import importlib.util as u; from pathlib import Path; import h5py_s3; p=Path(h5py_s3.__file__).parent; assert (p/'py.typed').is_file(), 'py.typed missing'; assert list(p.rglob('*.pyi')), 'No .pyi files installed'; assert 'ros3' in h5py_s3.registered_drivers(), 'ROS3 driver missing'; assert u.find_spec('h5py') is None, 'Unexpected h5py package installed'"
+
     steps:
       - uses: actions/checkout@v6
 
@@ -118,6 +128,26 @@ jobs:
         run: |
           uvx pip download --no-binary h5py h5py=="$H5PY_VERSION"
           tar xzf h5py-*.tar.gz
+          cp licenses/* h5py-*/licenses/
+
+      - name: Prepare h5py source, stubs and tests
+        run: |
+          sh scripts/rename_module.sh \
+            h5py-*/ \
+            "$GITHUB_WORKSPACE/typings/h5py_s3"
+
+          H5PY_SOURCE="$(find . -maxdepth 1 -type d -name 'h5py-*' -print -quit)"
+
+          if [ -z "$H5PY_SOURCE" ]; then
+            echo "ERROR: extracted h5py source not found" >&2
+            exit 1
+          fi
+
+          mkdir -p "$H5PY_SOURCE/tests_h5py_s3"
+
+          cp tests/test_ros3.py \
+             tests/test_typing.py \
+             "$H5PY_SOURCE/tests_h5py_s3/"
 
       - name: Build wheels
         env:
@@ -129,12 +159,15 @@ jobs:
             *) echo "ERROR: version $PACKAGE_VERSION does not match h5py $H5PY_VERSION" >&2; exit 1 ;;
           esac
           echo "Building h5py-s3 $PACKAGE_VERSION"
-          cp licenses/* h5py-*/licenses/
-          sh scripts/rename_module.sh h5py-*/
-          cd h5py-*/
+
+          H5PY_SOURCE="$(find . -maxdepth 1 -type d -name 'h5py-*' -print -quit)"
+          cd "$H5PY_SOURCE"
+
           uvx --from toml-cli toml set --toml-path pyproject.toml project.name h5py-s3
           uvx --from toml-cli toml set --toml-path pyproject.toml project.version "$PACKAGE_VERSION"
-          uvx cibuildwheel --output-dir ../wheelhouse
+
+          mkdir -p "$GITHUB_WORKSPACE/wheelhouse"
+          uvx cibuildwheel --output-dir "$GITHUB_WORKSPACE/wheelhouse"
 
       - name: Upload wheels artifact
         uses: actions/upload-artifact@v6
